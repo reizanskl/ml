@@ -1,0 +1,330 @@
+{
+  "name": "Solar Buildings Pipeline - Batch Processing",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "hours",
+              "hoursInterval": 24
+            }
+          ]
+        }
+      },
+      "id": "schedule-trigger",
+      "name": "Schedule Trigger",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.1,
+      "position": [200, 300]
+    },
+    {
+      "parameters": {},
+      "id": "manual-trigger",
+      "name": "Manual Trigger",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [200, 500]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://overpass.kumi.systems/api/interpreter",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/x-www-form-urlencoded"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "form-urlencoded",
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "data",
+              "value": "[out:json][timeout:120];\narea[\"name\"=\"Lisboa\"][\"admin_level\"=\"6\"]->.searchArea;\n(\n  way[\"building\"=\"industrial\"](area.searchArea);\n  way[\"building\"=\"warehouse\"](area.searchArea);\n  way[\"building\"=\"commercial\"](area.searchArea);\n  way[\"building\"=\"retail\"](area.searchArea);\n  way[\"building\"=\"office\"](area.searchArea);\n  way[\"building\"=\"factory\"](area.searchArea);\n  way[\"building\"=\"manufacture\"](area.searchArea);\n  way[\"building\"=\"supermarket\"](area.searchArea);\n  way[\"building\"=\"hotel\"](area.searchArea);\n  way[\"building\"=\"hospital\"](area.searchArea);\n  way[\"building\"=\"school\"](area.searchArea);\n  way[\"building\"=\"university\"](area.searchArea);\n);\nout body;\n>;\nout skel qt;"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 120000
+        }
+      },
+      "id": "query-osm",
+      "name": "Query Overpass API",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.1,
+      "position": [450, 400]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Обработка данных из Overpass API\nconst elements = $input.first().json.elements || [];\nconst maxBuildings = 10000; // Топ 10000 зданий\nconst minArea = 500; // Минимальная площадь\n\n// Разделяем на узлы и здания\nconst nodes = {};\nconst ways = [];\n\nelements.forEach(el => {\n  if (el.type === 'node') {\n    nodes[el.id] = { lat: el.lat, lon: el.lon };\n  } else if (el.type === 'way' && el.tags && el.nodes) {\n    ways.push(el);\n  }\n});\n\n// Функция для расчета площади полигона\nfunction calculateArea(coords) {\n  if (coords.length < 3) return 0;\n  let area = 0;\n  const R = 6371000;\n  for (let i = 0; i < coords.length - 1; i++) {\n    const lat1 = coords[i].lat * Math.PI / 180;\n    const lat2 = coords[i + 1].lat * Math.PI / 180;\n    const lon1 = coords[i].lon * Math.PI / 180;\n    const lon2 = coords[i + 1].lon * Math.PI / 180;\n    area += (lon2 - lon1) * (2 + Math.sin(lat1) + Math.sin(lat2));\n  }\n  return Math.abs(area * R * R / 2);\n}\n\nconst buildings = [];\nways.forEach(way => {\n  const coords = way.nodes.map(nodeId => nodes[nodeId]).filter(n => n);\n  if (coords.length < 3) return;\n  \n  const centerLat = coords.reduce((sum, c) => sum + c.lat, 0) / coords.length;\n  const centerLon = coords.reduce((sum, c) => sum + c.lon, 0) / coords.length;\n  const area = calculateArea(coords);\n  \n  if (area < minArea) return;\n  \n  buildings.push({\n    buildingId: `way/${way.id}`,\n    latitude: centerLat,\n    longitude: centerLon,\n    buildingType: way.tags.building || 'unknown',\n    name: way.tags.name || '',\n    address: way.tags['addr:street'] || '',\n    roofArea: Math.round(area)\n  });\n});\n\nconst sorted = buildings.sort((a, b) => b.roofArea - a.roofArea).slice(0, maxBuildings);\nconsole.log(`Найдено ${buildings.length} зданий, взято ${sorted.length}`);\nreturn sorted.map(b => ({ json: b }));"
+      },
+      "id": "process-buildings",
+      "name": "Process Buildings",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [700, 400]
+    },
+    {
+      "parameters": {
+        "batchSize": 3,
+        "options": {}
+      },
+      "id": "loop-batches",
+      "name": "Loop Over Batches",
+      "type": "n8n-nodes-base.splitInBatches",
+      "typeVersion": 3,
+      "position": [950, 400]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://solar-detection:3001/detection/analyze",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"buildingId\": \"{{ $json.buildingId }}\",\n  \"latitude\": {{ $json.latitude }},\n  \"longitude\": {{ $json.longitude }},\n  \"roofArea\": {{ $json.roofArea }}\n}",
+        "options": {
+          "timeout": 120000
+        }
+      },
+      "id": "detect-panels",
+      "name": "Detect Solar Panels",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.1,
+      "position": [1200, 400]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Берём входные данные из текущего батча\nconst items = $input.all();\nconst batchItems = $('Loop Over Batches').all();\n\nconst results = [];\nfor (let i = 0; i < items.length; i++) {\n  const detection = items[i].json;\n  const building = batchItems[i]?.json || {};\n  \n  results.push({\n    json: {\n      buildingId: building.buildingId || detection.buildingId,\n      latitude: building.latitude,\n      longitude: building.longitude,\n      roofArea: building.roofArea,\n      buildingType: building.buildingType,\n      name: building.name,\n      address: building.address,\n      hasSolarPanels: detection.hasSolarPanels || false,\n      coveragePercent: detection.coveragePercent || 0,\n      confidence: detection.confidence || 0\n    }\n  });\n}\n\nreturn results;"
+      },
+      "id": "merge-results",
+      "name": "Merge Results",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1450, 400]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": ""
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.hasSolarPanels }}",
+              "rightValue": false,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "filter-no-panels",
+      "name": "Filter No Panels",
+      "type": "n8n-nodes-base.filter",
+      "typeVersion": 2,
+      "position": [1700, 400]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://lead-validation:3002/validation/validate",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"buildingId\": \"{{ $json.buildingId }}\",\n  \"latitude\": {{ $json.latitude }},\n  \"longitude\": {{ $json.longitude }},\n  \"roofArea\": {{ $json.roofArea }},\n  \"buildingType\": \"{{ $json.buildingType }}\",\n  \"address\": \"{{ $json.address }}\",\n  \"name\": \"{{ $json.name }}\"\n}",
+        "options": {
+          "timeout": 60000
+        }
+      },
+      "id": "validate-lead",
+      "name": "Validate Lead",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.1,
+      "position": [1950, 400]
+    },
+    {
+      "parameters": {
+        "jsCode": "const items = $input.all();\nconst filtered = $('Filter No Panels').all();\n\nconst results = [];\nfor (let i = 0; i < items.length; i++) {\n  const validation = items[i].json;\n  const building = filtered[i]?.json || {};\n  \n  results.push({\n    json: {\n      buildingId: building.buildingId,\n      latitude: building.latitude,\n      longitude: building.longitude,\n      roofArea: building.roofArea,\n      buildingType: building.buildingType,\n      name: validation.companyName || building.name || '',\n      companyName: validation.companyName || '',\n      address: validation.address || building.address || '',\n      phone: validation.phone || '',\n      website: validation.website || '',\n      placeId: validation.placeId || '',\n      hasSolarPanels: building.hasSolarPanels,\n      coveragePercent: building.coveragePercent,\n      confidence: building.confidence,\n      leadScore: validation.leadScore || 0,\n      priority: validation.priority || 'low',\n      processedAt: new Date().toISOString()\n    }\n  });\n}\n\nreturn results;"
+      },
+      "id": "prepare-output",
+      "name": "Prepare Output",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2200, 400]
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "1m6xMX6jmsebZXgqMYUcTDAx49MaLriK4u-bcUZwUimg"
+        },
+        "sheetName": {
+          "__rl": true,
+          "mode": "name",
+          "value": "Лист1"
+        },
+        "columns": {
+          "mappingMode": "autoMapInputData",
+          "value": {}
+        },
+        "options": {}
+      },
+      "id": "save-to-sheets",
+      "name": "Save to Google Sheets",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [2450, 400],
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "google-sheets-cred",
+          "name": "Google Sheets account"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Schedule Trigger": {
+      "main": [
+        [
+          {
+            "node": "Query Overpass API",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Manual Trigger": {
+      "main": [
+        [
+          {
+            "node": "Query Overpass API",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Query Overpass API": {
+      "main": [
+        [
+          {
+            "node": "Process Buildings",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Process Buildings": {
+      "main": [
+        [
+          {
+            "node": "Loop Over Batches",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Loop Over Batches": {
+      "main": [
+        [],
+        [
+          {
+            "node": "Detect Solar Panels",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Detect Solar Panels": {
+      "main": [
+        [
+          {
+            "node": "Merge Results",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Merge Results": {
+      "main": [
+        [
+          {
+            "node": "Filter No Panels",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Filter No Panels": {
+      "main": [
+        [
+          {
+            "node": "Validate Lead",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate Lead": {
+      "main": [
+        [
+          {
+            "node": "Prepare Output",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare Output": {
+      "main": [
+        [
+          {
+            "node": "Save to Google Sheets",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Save to Google Sheets": {
+      "main": [
+        [
+          {
+            "node": "Loop Over Batches",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true
+  },
+  "versionId": "4",
+  "meta": {
+    "instanceId": "solar-buildings-pipeline"
+  },
+  "id": "solar-buildings-batch-processing"
+}

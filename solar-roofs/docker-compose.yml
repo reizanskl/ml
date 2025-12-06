@@ -1,0 +1,146 @@
+name: solar-buildings
+
+services:
+  # n8n - Оркестратор бизнес-процессов
+  n8n:
+    build:
+      context: ./n8n
+      dockerfile: Dockerfile
+    container_name: solar-n8n
+    restart: unless-stopped
+    ports:
+      - "5678:5678"
+    environment:
+      - N8N_BASIC_AUTH_ACTIVE=true
+      - N8N_BASIC_AUTH_USER=${N8N_USER:-admin}
+      - N8N_BASIC_AUTH_PASSWORD=${N8N_PASSWORD:-admin}
+      - N8N_HOST=${N8N_HOST:-localhost}
+      - N8N_PORT=5678
+      - N8N_PROTOCOL=http
+      - NODE_ENV=production
+      - EXECUTIONS_DATA_SAVE_ON_ERROR=all
+      - EXECUTIONS_DATA_SAVE_ON_SUCCESS=all
+      - EXECUTIONS_DATA_SAVE_MANUAL_EXECUTIONS=true
+      - GENERIC_TIMEZONE=${TIMEZONE:-Europe/Lisbon}
+      # API endpoints микросервисов
+      - SOLAR_DETECTION_API_URL=http://solar-detection:3001
+      - LEAD_VALIDATION_API_URL=http://lead-validation:3002
+      # Google APIs
+      - GOOGLE_MAPS_API_KEY=${GOOGLE_MAPS_API_KEY}
+      - GOOGLE_SHEETS_SPREADSHEET_ID=${GOOGLE_SHEETS_SPREADSHEET_ID}
+      - GOOGLE_SERVICE_ACCOUNT_EMAIL=${GOOGLE_SERVICE_ACCOUNT_EMAIL}
+      # Mapbox
+      - MAPBOX_ACCESS_TOKEN=${MAPBOX_ACCESS_TOKEN}
+    volumes:
+      - n8n_data:/home/node/.n8n
+      - ./n8n/workflows:/home/node/.n8n/workflows
+      - ./logs/n8n:/home/node/.n8n/logs
+    networks:
+      - solar-network
+    depends_on:
+      - solar-detection
+      - lead-validation
+
+  # Микросервис детекции солнечных панелей
+  solar-detection:
+    build:
+      context: ./services/solar-detection
+      dockerfile: Dockerfile
+    container_name: solar-detection
+    restart: unless-stopped
+    ports:
+      - "3001:3001"
+    environment:
+      - NODE_ENV=production
+      - PORT=3001
+      - MAPBOX_ACCESS_TOKEN=${MAPBOX_ACCESS_TOKEN}
+      - LOG_LEVEL=${LOG_LEVEL:-info}
+      - CACHE_ENABLED=true
+      - RATE_LIMIT_ENABLED=true
+      - RATE_LIMIT_MAX=100
+      - RATE_LIMIT_WINDOW_MS=60000
+      # ML модель настройки
+      - MODEL_CONFIDENCE_THRESHOLD=0.6
+      - SOLAR_PANEL_COVERAGE_THRESHOLD=${SOLAR_PANEL_THRESHOLD:-5}
+    volumes:
+      - ./services/solar-detection/models:/app/models
+      - ./logs/solar-detection:/app/logs
+      - solar_detection_cache:/app/cache
+    networks:
+      - solar-network
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:3001/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # Микросервис валидации лидов
+  lead-validation:
+    build:
+      context: ./services/lead-validation
+      dockerfile: Dockerfile
+    container_name: lead-validation
+    restart: unless-stopped
+    ports:
+      - "3002:3002"
+    environment:
+      - NODE_ENV=production
+      - PORT=3002
+      - OPENAI_API_KEY=${OPENAI_API_KEY}
+      - GOOGLE_PLACES_API_KEY=${GOOGLE_PLACES_API_KEY}
+      - LOG_LEVEL=${LOG_LEVEL:-info}
+      - CACHE_ENABLED=true
+      - RATE_LIMIT_ENABLED=true
+      - RATE_LIMIT_MAX=100
+      - RATE_LIMIT_WINDOW_MS=60000
+      # Настройки классификации
+      - CLASSIFICATION_MODEL=${CLASSIFICATION_MODEL:-gpt-4o-mini}
+      - CLASSIFICATION_CONFIDENCE_THRESHOLD=0.6
+      # Веса факторов для оценки лидов
+      - SCORE_WEIGHT_AREA=25
+      - SCORE_WEIGHT_INDUSTRY=30
+      - SCORE_WEIGHT_DATA_COMPLETENESS=20
+      - SCORE_WEIGHT_CONFIDENCE=15
+      - SCORE_WEIGHT_CONTACTS=10
+    volumes:
+      - ./logs/lead-validation:/app/logs
+      - lead_validation_cache:/app/cache
+    networks:
+      - solar-network
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:3002/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # React Dashboard
+  dashboard:
+    build:
+      context: ./dashboard
+      dockerfile: Dockerfile
+      args:
+        - REACT_APP_GOOGLE_MAPS_API_KEY=${GOOGLE_MAPS_API_KEY}
+    container_name: solar-dashboard
+    restart: unless-stopped
+    ports:
+      - "3000:80"
+    environment:
+      - REACT_APP_GOOGLE_MAPS_API_KEY=${GOOGLE_MAPS_API_KEY}
+      - REACT_APP_GOOGLE_SHEETS_SPREADSHEET_ID=${GOOGLE_SHEETS_SPREADSHEET_ID}
+      - REACT_APP_API_BASE_URL=${DASHBOARD_API_URL:-http://localhost:5678}
+    networks:
+      - solar-network
+    depends_on:
+      - n8n
+
+networks:
+  solar-network:
+    driver: bridge
+
+volumes:
+  n8n_data:
+    driver: local
+  solar_detection_cache:
+    driver: local
+  lead_validation_cache:
+    driver: local

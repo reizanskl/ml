@@ -1,0 +1,7 @@
+{
+  "data_format": "channels_first",
+  "default_to_square": true,
+  "device": null,
+  "do_convert_rgb": true,
+  "return_tensors": true
+}
